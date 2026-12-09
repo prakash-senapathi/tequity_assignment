@@ -63,7 +63,7 @@ export class FakeSalesforce {
       res.writeHead(isUpsert ? 201 : 204, { 'content-type': 'application/json' }).end(isUpsert ? JSON.stringify({ id }) : '');
       // Salesforce then notifies us, as it does for any change. This is the echo.
       this.emit({
-        eventId: `evt_${++this.seq}`,
+        eventId: `evt_sf_${++this.seq}`,
         recordId: id,
         objectType: (type === 'Account' ? 'Customer' : 'Contact') as ObjectType,
         occurredAt: new Date().toISOString(),

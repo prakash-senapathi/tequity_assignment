@@ -29,13 +29,25 @@ export class Store {
     const result = fn(draft);
     const tmp = this.file + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(draft));
-    fs.renameSync(tmp, this.file);
+    renameWithRetry(tmp, this.file);
     this.state = draft;
     return result;
   }
 
   read<T>(fn: (s: Readonly<State>) => T): T {
     return fn(this.state);
+  }
+}
+
+// On Windows, OneDrive or antivirus can hold the target file for a few ms (EPERM/EBUSY).
+function renameWithRetry(from: string, to: string) {
+  for (let i = 0; ; i++) {
+    try {
+      return fs.renameSync(from, to);
+    } catch (e: any) {
+      if (i >= 50 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
   }
 }
 
