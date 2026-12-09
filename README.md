@@ -27,6 +27,7 @@ What the demo checks (each prints PASS/FAIL; exit code 1 on any failure):
 | 5 | Older webhook after a newer one → newer value stays; older one kept as `superseded` | §8 order |
 | 6 | Salesforce down, portal edit, our process restarts, Salesforce back → call delivered | §9 outage |
 | 7 | 20 creates, 2 throttled with 429 → all land, never more than CAP calls in any second, no duplicate records | §7 limiter |
+| 8 | Long outage: breaker sends one probe per interval; back-off fast-forwarded to 300 s; on recovery the drain starts within one probe interval | §9 recovery |
 
 ## Layout
 
