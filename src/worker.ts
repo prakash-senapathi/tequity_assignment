@@ -19,7 +19,8 @@ export class Worker {
   private running = false;
   private timer?: NodeJS.Timeout;
   private consecutiveFailures = 0;
-  private breakerOpenUntil = 0;
+  breakerOpen = false;
+  private nextProbeAt = 0;
   private log: (m: string) => void;
 
   constructor(private store: Store, private o: WorkerOptions) {
@@ -51,16 +52,19 @@ export class Worker {
   /** Claim due rows (SELECT ... FOR UPDATE SKIP LOCKED in Postgres) and send them. */
   async tick() {
     const now = Date.now();
-    const breakerOpen = now < this.breakerOpenUntil;
+    // Breaker open: send nothing except one probe per breakerProbeMs. The probe takes the
+    // oldest pending row even if its back-off has not expired; that is the point of probing.
+    if (this.breakerOpen && now < this.nextProbeAt) return;
+    const probing = this.breakerOpen;
     const claimed = this.store.tx((s) => {
       const due = s.outbox
-        .filter((r) => r.status === 'pending' && r.nextAttemptAt <= now)
+        .filter((r) => r.status === 'pending' && (probing || r.nextAttemptAt <= now))
         .filter((r) => !s.outbox.some((x) => x.portalId === r.portalId && x.status === 'in_flight'))
-        .slice(0, breakerOpen ? 1 : 50);
+        .slice(0, probing ? 1 : 50);
       due.forEach((r) => (r.status = 'in_flight'));
       return due.map((r) => ({ ...r }));
     });
-    if (breakerOpen && claimed.length) this.breakerOpenUntil = now + (this.o.breakerProbeMs ?? 30_000);
+    if (probing) this.nextProbeAt = now + (this.o.breakerProbeMs ?? 30_000);
     await Promise.all(claimed.map((r) => this.send(r)));
   }
 
@@ -104,8 +108,8 @@ export class Worker {
       return this.finish(row, 'pending', `unreachable: ${(e as Error).message}`, this.backoff(row.attempts));
     }
 
+    this.noteReachable(); // any HTTP answer means Salesforce is up again
     if (res.ok) {
-      this.consecutiveFailures = 0;
       const json: any = await res.json().catch(() => ({}));
       return this.finish(row, 'done', undefined, 0, row.op === 'create' ? json.id : undefined);
     }
@@ -122,10 +126,29 @@ export class Worker {
   }
 
   private noteFailure() {
-    if (++this.consecutiveFailures >= 10 && Date.now() >= this.breakerOpenUntil) {
-      this.breakerOpenUntil = Date.now() + (this.o.breakerProbeMs ?? 30_000);
-      this.log('circuit breaker open: probing only');
+    if (++this.consecutiveFailures >= 10 && !this.breakerOpen) {
+      this.breakerOpen = true;
+      this.nextProbeAt = Date.now() + (this.o.breakerProbeMs ?? 30_000);
+      this.log('circuit breaker OPEN: one probe per interval, no drain');
     }
+  }
+
+  /**
+   * Salesforce answered. If we were in outage mode, close the breaker and make every
+   * pending row due NOW: rows backed off to the 300 s cap must not delay the drain.
+   * The rate limiter still caps the drain speed.
+   */
+  private noteReachable() {
+    this.consecutiveFailures = 0;
+    if (!this.breakerOpen) return;
+    this.breakerOpen = false;
+    const now = Date.now();
+    const n = this.store.tx((s) => {
+      const rows = s.outbox.filter((r) => r.status === 'pending');
+      rows.forEach((r) => (r.nextAttemptAt = now));
+      return rows.length;
+    });
+    this.log(`circuit breaker CLOSED: Salesforce reachable, ${n} pending rows due now`);
   }
 
   private backoff(attempts: number) {

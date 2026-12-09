@@ -35,7 +35,7 @@ Fields in scope: Customer `name, status, owner`; Contact `fullName, phone, email
      │                                    │      └──── 1 txn ─────┴──► Postgres ◄───┘    │         │
      │                                    │                 records, field_changes,      │         │
      │                                    │                 inbound_events, outbox       │         │
-     └────────(B) record API, HTTPS, ≤80 req/s ◄─────────────────────────────────────────┘         │
+     └────────(B) record API, HTTPS, ≤70 req/s ◄─────────────────────────────────────────┘         │
                                           │ catch-up job ──(B) query changed records──► same inbound path
                                           └─────────────────────────────────────────────────────────┘
 ```
@@ -191,7 +191,7 @@ Latency: one transaction, single-digit milliseconds. The record is visible in th
 
 **Worker role, in a loop:**
 1. Claim rows: `UPDATE outbox SET status='in_flight' WHERE id IN (SELECT id FROM outbox WHERE status='pending' AND next_attempt_at <= now() ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED)`. Several workers can run; each record has at most one pending row, so per-record order holds.
-2. For each row, take a permit from the **rate limiter: at most 80 calls in any sliding 1,000 ms window** (a shared counter in Redis or Postgres when there are several workers). Every call counts, retries and catch-up queries included. Not a token bucket: a bucket with burst 80 can let 160 calls into one sliding second.
+2. For each row, take a permit from the **rate limiter: at most 80 calls in any sliding 1,150 ms window** (≈ 70 calls/s; the 150 ms covers network jitter, see §9) (a shared counter in Redis or Postgres when there are several workers). Every call counts, retries and catch-up queries included. Not a token bucket: a bucket with burst 80 can let 160 calls into one sliding second.
 3. Read **current** values of the listed fields from `records`. (Values are not stored in the outbox. If a newer Salesforce value arrived meanwhile, we send that, so we never overwrite Salesforce with something older.) Skip fields whose current `source` is `salesforce`, because Salesforce already has them.
 4. Call (B). Contact with a customer that has no `sf_id` yet: wait; it is retried after the customer's create.
 5. Result:
@@ -201,7 +201,7 @@ Latency: one transaction, single-digit milliseconds. The record is visible in th
    - `400` / `404`: `failed`, alert. The value stays in the portal.
 6. A sweeper resets `in_flight` rows older than 60 s to `pending` (worker crashed mid-call). That can resend a call: safe, because update sets absolute values and create is an upsert by `Portal_Id__c`.
 
-**30-second target in normal running:** poll every 500 ms + one call (~300 ms) ≈ **1 s p50**, a few seconds p99. Steady state needs 10 req/s of an 80 req/s budget.
+**30-second target in normal running:** poll every 500 ms + one call (~300 ms) ≈ **1 s p50**, a few seconds p99. Steady state needs 10 req/s of a ~70 req/s budget.
 
 ---
 
@@ -223,19 +223,23 @@ Latency: one transaction, single-digit milliseconds. The record is visible in th
 
 **What is on disk:** every portal edit made during the outage is an `outbox` row in Postgres (committed with the edit). Restarting the worker loses nothing; rows in `in_flight` are reset by the sweeper.
 
-**During the outage:** calls fail with connection errors → exponential back-off, capped at 300 s per row. The worker also has a circuit breaker: after 10 consecutive failures it sends one probe call every 30 s instead of draining. So the outage costs almost no calls.
+**During the outage:** calls fail with connection errors → exponential back-off, capped at 300 s per row. After 10 consecutive failures the **circuit breaker opens**: the worker sends nothing except **one probe every 30 s**, using the oldest pending row even if its back-off has not expired. 6 h ÷ 30 s = 720 probe calls for the whole outage.
+
+**Recovery:** the first probe that gets any HTTP answer **closes the breaker and sets every pending row due now**. Without that step, rows backed off to the 300 s cap would hold the drain back by up to 5 minutes. (Found while tracing the code; the first version kept the breaker open until a timer expired and left rows on their back-off.) The drain therefore starts at most one probe interval (30 s) after Salesforce is back.
 
 **Backlog arithmetic (outbound):**
 
 ```
-portal edits in 6 h      = 10 edits/s × 6 × 3,600 s      = 216,000 edits
-merged per record (50%)  = 216,000 × 0.5                  = 108,000 calls
-drain rate               = 80 calls/s budget − 10 calls/s still arriving = 70 calls/s net
-drain time               = 108,000 ÷ 70 = 1,543 s         ≈ 26 minutes
-worst case, no merging   = 216,000 ÷ 70 = 3,086 s         ≈ 51 minutes
+portal edits in 6 h      = 10 edits/s × 6 × 3,600 s           = 216,000 edits
+merged per record (50%)  = 216,000 × 0.5                       = 108,000 calls
+send rate                = 80 calls per 1.15 s window          ≈ 70 calls/s
+drain rate               = 70 calls/s − 10 calls/s still arriving = 60 calls/s net
+drain time               = 108,000 ÷ 60 = 1,800 s              = 30 minutes
+worst case, no merging   = 216,000 ÷ 60 = 3,600 s              = 60 minutes
+plus start-up            ≤ one probe interval                   ≤ 0.5 minutes
 ```
 
-Why 80 not 100: 20 req/s is headroom for catch-up queries, retries after 429, and other integrations on the same Salesforce org. Merging assumes edits concentrate on records being worked on that day; the 51-minute line is the bound.
+Why 80 per 1.15 s and not 100 per 1 s: 20 calls of headroom for catch-up queries, retries after 429, and other integrations on the same Salesforce org; the extra 150 ms is because Salesforce counts calls when they arrive, and network jitter can squeeze calls we sent 1,000 ms apart into less than a second at their end (the demo caught this: 6 arrivals in one second at a cap of 5 before the margin). Merging assumes edits concentrate on records being worked on that day; the 60-minute line is the bound.
 
 **Inbound (webhooks lost during the outage):** the catch-up job.
 1. `sync_state.last_seen_modstamp` per object.
@@ -244,7 +248,7 @@ Why 80 not 100: 20 req/s is headroom for catch-up queries, retries after 429, an
 4. Each history row becomes a synthetic event `eventId = "sfhist:" + historyRowId`, `occurredAt = CreatedDate`, `changedBy = CreatedBy`. It goes through §6: same dedupe, same per-field rule, same history. Running it twice is harmless.
 5. Advance `last_seen_modstamp` after the batch commits.
 
-Cost: 40 edits/s × 21,600 s = 864,000 Salesforce edits. If they touch ~150,000 records: 150,000 ÷ 2,000 = 75 query pages + ~75 history pages = **~150 calls**, which is two seconds of budget. The drain time above stands.
+Cost: 40 edits/s × 21,600 s = 864,000 Salesforce edits. If they touch ~150,000 records: 150,000 ÷ 2,000 = 75 query pages + ~75 history pages = **~150 calls**, about two seconds of budget. The drain time above stands.
 
 Fallback if the assumed APIs do not exist: nightly full scan, 5,000,000 ÷ 2,000 = 2,500 calls ≈ 31 s at 80/s; recovers values with actor "unknown (reconciliation)". Listed as a known gap.
 

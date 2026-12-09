@@ -10,6 +10,7 @@ export class FakeSalesforce {
   requestTimes: number[] = [];
   mode: 'up' | 'down' = 'up';
   throttleNext = 0; // answer the next N calls with 429
+  refused = 0; // calls that hit us while down
   private server?: http.Server;
   private seq = 1000;
 
@@ -36,7 +37,10 @@ export class FakeSalesforce {
   }
 
   private handle(req: http.IncomingMessage, res: http.ServerResponse) {
-    if (this.mode === 'down') return req.socket.destroy(); // looks like unreachable
+    if (this.mode === 'down') {
+      this.refused++;
+      return req.socket.destroy(); // looks like unreachable
+    }
     this.requestTimes.push(Date.now());
     if (this.throttleNext > 0) {
       this.throttleNext--;

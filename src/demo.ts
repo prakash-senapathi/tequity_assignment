@@ -139,6 +139,33 @@ async function main() {
   check(sf.maxPerSecond() <= CAP, `max calls in any 1 s window = ${sf.maxPerSecond()} (cap ${CAP})`);
   check(dupRecords === 21, `no duplicates from create echoes: ${dupRecords} records in portal (1 contact + 20 customers)`);
 
+  // ---------------------------------------------------------------- 8
+  title('8. Long outage: breaker limits calls to probes; on recovery the drain starts at once');
+  worker.stop();
+  const PROBE_MS = 1000;
+  worker = new Worker(store, { ...workerOpts, maxBackoffMs: 300_000, breakerProbeMs: PROBE_MS }); // production back-off cap
+  worker.start();
+  sf.mode = 'down';
+  const outageIds = Array.from({ length: 12 }, (_, i) =>
+    portalSave(store, { objectType: 'Customer', changedFields: { name: `Outage customer ${i}`, status: 'New', owner: 'cs' } }, 'cs.user@client.example').portalId);
+  await waitFor(() => worker.breakerOpen, 10_000);
+  check(worker.breakerOpen, 'breaker opened after 10 consecutive failures');
+  // Fast-forward: after hours down every row has backed off to the 300 s cap.
+  store.tx((s) => s.outbox.filter((r) => r.status === 'pending').forEach((r) => (r.nextAttemptAt = Date.now() + 300_000)));
+  const refusedBefore = sf.refused;
+  await sleep(3 * PROBE_MS + 200);
+  const probes = sf.refused - refusedBefore;
+  check(probes >= 2 && probes <= 4, `while down for ~3 s: ${probes} calls (one probe per ${PROBE_MS} ms), not a retry storm`);
+  console.log('        -- Salesforce back up; every row is still scheduled 300 s out --');
+  const tUp = Date.now();
+  sf.mode = 'up';
+  const firstDelivered = await waitFor(() => store.read((s) => outageIds.some((id) => s.records[id].sfId)), 10_000);
+  const startLag = Date.now() - tUp;
+  check(firstDelivered && startLag <= PROBE_MS + 500, `drain started ${startLag} ms after recovery (bound: one probe interval), not 300 s`);
+  await waitFor(() => store.read((s) => outageIds.every((id) => s.records[id].sfId)), 15_000);
+  check(store.read((s) => outageIds.every((id) => s.records[id].sfId)), `all 12 outage edits delivered ${((Date.now() - tUp) / 1000).toFixed(1)} s after recovery at cap ${CAP}/s`);
+  check(!worker.breakerOpen, 'breaker closed');
+
   worker.stop();
   server2.close();
   await sf.stop();
