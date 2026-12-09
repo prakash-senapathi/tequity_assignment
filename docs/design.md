@@ -90,7 +90,7 @@ Order rule: first whatever loses data silently, last whatever only costs time.
 6. **Outage: drain and catch-up.** Builds on (5) and (3).
 7. **Observability.**
 
-Components appear only when a subproblem needs them: per-field metadata (1), `id_map` (2), `inbound_events` (3), the integration user check (4), `outbox` + token bucket (5), `sync_state` + catch-up job (6).
+Components appear only when a subproblem needs them: per-field metadata (1), `id_map` (2), `inbound_events` (3), the integration user check (4), `outbox` + rate limiter (5), `sync_state` + catch-up job (6).
 
 ---
 
@@ -190,7 +190,7 @@ Latency: one transaction, single-digit milliseconds. The record is visible in th
 
 **Worker role, in a loop:**
 1. Claim rows: `UPDATE outbox SET status='in_flight' WHERE id IN (SELECT id FROM outbox WHERE status='pending' AND next_attempt_at <= now() ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED)`. Several workers can run; each record has at most one pending row, so per-record order holds.
-2. For each row, take a token from the **token bucket: 80 tokens/s**, burst 80. Every call counts, retries included.
+2. For each row, take a permit from the **rate limiter: at most 80 calls in any sliding 1,000 ms window** (a shared counter in Redis or Postgres when there are several workers). Every call counts, retries and catch-up queries included. Not a token bucket: a bucket with burst 80 can let 160 calls into one sliding second.
 3. Read **current** values of the listed fields from `records`. (Values are not stored in the outbox. If a newer Salesforce value arrived meanwhile, we send that, so we never overwrite Salesforce with something older.) Skip fields whose current `source` is `salesforce`, because Salesforce already has them.
 4. Call (B). Contact with a customer that has no `sf_id` yet: wait; it is retried after the customer's create.
 5. Result:
@@ -278,5 +278,5 @@ Deletes and merges; login screens and UI; a second region; load test against rea
 | Postgres tables | `store.ts`: JSON file, written to a temp file then renamed per transaction (stands in for a committed Postgres transaction) |
 | Webhook endpoint | `inbound.ts` + HTTP server in `service.ts` |
 | Portal save | `portal.ts` |
-| Outbound worker, token bucket | `worker.ts`, `rateLimiter.ts` |
+| Outbound worker, rate limiter | `worker.ts`, `rateLimiter.ts` |
 | Salesforce | `fakeSalesforce.ts`: HTTP server that can be switched down, return 429, and send webhooks for our writes |
