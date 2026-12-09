@@ -172,7 +172,7 @@ Consequences:
 4. `INSERT INTO inbound_events(event_id) ON CONFLICT DO NOTHING`. **0 rows → duplicate:** `COMMIT`, return `200`. Nothing else happens.
 5. Find the record by `sf_id` with `SELECT ... FOR UPDATE` (row lock: two webhooks for one record apply in turn). Not found → create it (`changeType=create`, or an unknown id).
 6. If full record (Q2): drop fields equal to the current value.
-7. For each field, run the rule in §5. Write `field_changes` rows. If `changedBy` is the integration user and the value equals our current value: outcome `echo` (§8).
+7. If `changedBy` is the integration user: every field gets a `field_changes` row with outcome `echo`, nothing is applied (§8). Otherwise, for each field, run the rule in §5 and write `field_changes` rows.
 8. **No outbox write. Ever.** (§8)
 9. `COMMIT`, return `200`.
 
@@ -212,7 +212,9 @@ Latency: one transaction, single-digit milliseconds. The record is visible in th
 
 **Loop.** Two rules:
 1. **Only portal saves write to the outbox. The inbound path never does.** That alone ends any loop: a value from Salesforce is never sent back to Salesforce.
-2. When our own update comes back as a webhook (`changedBy` = integration user, value equals ours), it is recorded with outcome `echo` and changes nothing. Its `occurredAt` is later than our commit, so without this check rule (§5) would re-stamp the field as a Salesforce edit by the integration user and lose who really made it.
+2. **Any webhook with `changedBy` = integration user is an echo**: recorded with outcome `echo`, never applied. The integration user only writes values that came from us, so we already hold them with the real actor and time.
+   - Why not "applied if newer" like other webhooks: the echo's `occurredAt` is Salesforce's time for *our* write, which is later than our commit. Race: portal sets city=A (t1), we send A, Salesforce stamps it t2; portal sets city=B at t3 < t2; then A's echo arrives. Comparing times would let the stale A (t2) overwrite B (t3). Comparing values would not catch it either, because A ≠ B.
+   - Found while writing the demo; the first draft of this rule was "integration user **and** value equals ours", which has this hole.
 
 ---
 
