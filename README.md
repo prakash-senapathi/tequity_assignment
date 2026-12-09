@@ -4,6 +4,7 @@ Round 1 exercise.
 
 - **Design document:** [docs/design.md](docs/design.md) (start here)
 - **Assumptions and open questions:** [docs/assumptions.md](docs/assumptions.md)
+- **10-minute walkthrough notes:** [docs/walkthrough.md](docs/walkthrough.md)
 
 ## Demo
 
