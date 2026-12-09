@@ -1,0 +1,16 @@
+{
+  "name": "tequity-sync-demo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Two-way Salesforce <-> portal sync demo against a fake Salesforce",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "tsc -p .",
+    "demo": "tsc -p . && node dist/demo.js",
+    "test": "tsc -p . && node --test dist/rules.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "typescript": "^5.4.0"
+  }
+}
