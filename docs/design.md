@@ -172,7 +172,7 @@ Consequences:
 3. `BEGIN`.
 4. `INSERT INTO inbound_events(event_id) ON CONFLICT DO NOTHING`. **0 rows → duplicate:** `COMMIT`, return `200`. Nothing else happens.
 5. Find the record by `sf_id` with `SELECT ... FOR UPDATE` (row lock: two webhooks for one record apply in turn). Not found, but `portalId` names one of our records → set its `sf_id` (the echo of our own create beat the worker). Still not found → create it.
-6. If full record (Q2): drop fields equal to the current value.
+6. If the payload is a full record (`fullRecord: true`, Q2): drop fields equal to the current value, because they did not change. In a changed-fields payload (our assumption) every field goes to the rule, so history keeps every fact.
 7. If `changedBy` is the integration user: every field gets a `field_changes` row with outcome `echo`, nothing is applied (§8). Otherwise, for each field, run the rule in §5 and write `field_changes` rows.
 8. **No outbox write. Ever.** (§8)
 9. `COMMIT`, return `200`.
@@ -217,6 +217,8 @@ Latency: one transaction, single-digit milliseconds. The record is visible in th
    - Why not "applied if newer" like other webhooks: the echo's `occurredAt` is Salesforce's time for *our* write, which is later than our commit. Race: portal sets city=A (t1), we send A, Salesforce stamps it t2; portal sets city=B at t3 < t2; then A's echo arrives. Comparing times would let the stale A (t2) overwrite B (t3). Comparing values would not catch it either, because A ≠ B.
    - Found while writing the demo; the first draft of this rule was "integration user **and** value equals ours", which has this hole.
 
+**The same change under two event ids.** After an outage the catch-up job (§9) imports a Salesforce edit as `sfhist:<id>`; if the real webhook for that edit then arrives late as `evt_<id>`, the eventId dedupe cannot see it. Rule: if history already holds a row for the same record, field, new value, `ts` and actor, the new row gets outcome **`duplicate`** and is not applied. One fact, recorded once as a change; the copy stays visible for audit. (In Postgres: an index on `field_changes(portal_id, field, ts)`.)
+
 ---
 
 ## 9. The 6-hour Salesforce outage
@@ -245,12 +247,12 @@ Why 80 per 1.15 s and not 100 per 1 s: 20 calls of headroom for catch-up queries
 1. `sync_state.last_seen_modstamp` per object.
 2. When Salesforce answers again (or every 15 minutes regardless), query records with `SystemModstamp > last_seen − 5 min` (overlap for skew), 2,000 per page. *Assumed API.*
 3. For those records, read field history in the window. *Assumed API.*
-4. Each history row becomes a synthetic event `eventId = "sfhist:" + historyRowId`, `occurredAt = CreatedDate`, `changedBy = CreatedBy`. It goes through §6: same dedupe, same per-field rule, same history. Running it twice is harmless.
+4. Each history row becomes a synthetic event `eventId = "sfhist:" + historyRowId`, `occurredAt = CreatedDate`, `changedBy = CreatedBy`. It goes through §6: same dedupe, same per-field rule, same history. Running it twice is harmless (same `sfhist:` id). A late real webhook for the same edit is caught by the same-fact rule in §8 and recorded as `duplicate`.
 5. Advance `last_seen_modstamp` after the batch commits.
 
 Cost: 40 edits/s × 21,600 s = 864,000 Salesforce edits. If they touch ~150,000 records: 150,000 ÷ 2,000 = 75 query pages + ~75 history pages = **~150 calls**, about two seconds of budget. The drain time above stands.
 
-Fallback if the assumed APIs do not exist: nightly full scan, 5,000,000 ÷ 2,000 = 2,500 calls ≈ 31 s at 80/s; recovers values with actor "unknown (reconciliation)". Listed as a known gap.
+Fallback if the assumed APIs do not exist: nightly full scan, 5,000,000 ÷ 2,000 = 2,500 calls ÷ 70 calls/s ≈ 36 s; recovers values with actor "unknown (reconciliation)". Listed as a known gap.
 
 **Ordering during the drain:** if a Salesforce user changed the same field during the outage, catch-up applies that change with its real `occurredAt`. Since the worker reads current values at send time (§7 step 3), we never push the older portal value over it.
 
@@ -285,3 +287,19 @@ Deletes and merges; login screens and UI; a second region; load test against rea
 | Portal save | `portal.ts` |
 | Outbound worker, rate limiter | `worker.ts`, `rateLimiter.ts` |
 | Salesforce | `fakeSalesforce.ts`: HTTP server that can be switched down, return 429, and send webhooks for our writes |
+| Sweeper (60 s) | `worker.ts` `tick()`; demo scenario 9 |
+| Same-fact `duplicate` rule | `rules.ts` `applyField()`; demo scenario 4 |
+
+Differences between the demo and this design, on purpose:
+
+- **Poll interval:** 100 ms in the demo (design: 500 ms) so the scenarios run fast.
+- **Cap:** 5 per 1.15 s in the demo (`CAP` env var), 80 per 1.15 s in production. The code enforces whatever it is given.
+- **Breaker probe:** 1 s in the demo (design: 30 s). Back-off cap is the production 300 s in scenario 8.
+- **Locks:** the demo serialises transactions in one process; Postgres uses `SELECT ... FOR UPDATE` and `SKIP LOCKED`.
+
+**Design only, not in the demo:**
+
+- **Catch-up job (§9).** It depends on the assumed Salesforce APIs (query by `SystemModstamp`, field history). The demo shows the rule it relies on: a replayed `sfhist:` event is recorded as `duplicate` (scenario 4).
+- **`loadedVersion` warning for two portal users (§5, Q4).** The conflict itself is handled (later commit wins, both in history); the UI warning is portal work, out of scope with the UI.
+- **Webhook-signature failure path** is in the code (`401`) but no scenario sends a bad signature.
+- **Customer-before-contact hold (§7 step 4)** is in `worker.ts` without a scenario.

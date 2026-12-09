@@ -2,7 +2,7 @@
 
 export type ObjectType = 'Contact' | 'Customer';
 export type Source = 'salesforce' | 'portal';
-export type Outcome = 'applied' | 'superseded' | 'echo';
+export type Outcome = 'applied' | 'superseded' | 'echo' | 'duplicate';
 
 export const FIELDS: Record<ObjectType, string[]> = {
   Customer: ['name', 'status', 'owner'],
@@ -46,6 +46,7 @@ export interface OutboxRow {
   status: 'pending' | 'in_flight' | 'done' | 'failed';
   attempts: number;
   nextAttemptAt: number; // epoch ms
+  claimedAt?: number; // epoch ms when set in_flight; the sweeper uses it
   lastError?: string;
 }
 
@@ -58,6 +59,7 @@ export interface Webhook {
   changedFields: Record<string, string>;
   changeType?: 'create' | 'update';
   portalId?: string; // Salesforce's Portal_Id__c external-id field, when set
+  fullRecord?: boolean; // true if changedFields holds the whole record, not just the changes
 }
 
 export const INTEGRATION_USER = 'integration@client.example';

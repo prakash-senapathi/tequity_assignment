@@ -23,11 +23,12 @@ What the demo checks (each prints PASS/FAIL; exit code 1 on any failure):
 | 1 | Sales creates a contact in Salesforce → it appears in the portal | §6 |
 | 2 | Finance changes city in the portal → Salesforce gets it; the echo webhook is recorded, never sent back | §7, §8 loop |
 | 3 | Sales changes phone → portal has new phone **and** the finance city; history shows who did each | §5 per-field |
-| 4 | Same webhook delivered twice → no effect | §8 duplicate |
+| 4 | Same webhook delivered twice → no effect; same change under a catch-up id → `duplicate` | §8 duplicate |
 | 5 | Older webhook after a newer one → newer value stays; older one kept as `superseded` | §8 order |
 | 6 | Salesforce down, portal edit, our process restarts, Salesforce back → call delivered | §9 outage |
 | 7 | 20 creates, 2 throttled with 429 → all land, never more than CAP calls in any second, no duplicate records | §7 limiter |
 | 8 | Long outage: breaker sends one probe per interval; back-off fast-forwarded to 300 s; on recovery the drain starts within one probe interval | §9 recovery |
+| 9 | A row stuck in_flight for 60 s (hung worker) is released and delivered without a restart | §7 sweeper |
 
 ## Layout
 

@@ -93,6 +93,9 @@ async function main() {
   const dup = await sf.emit(phoneEvt);
   check(dup.result === 'duplicate', `endpoint answered ${JSON.stringify(dup)}`);
   check(store.read((s) => s.fieldChanges.length) === before, 'no new history row, no change');
+  // Same change under a different eventId, as the outage catch-up job would replay it from field history.
+  const replay = await sf.emit({ ...phoneEvt, eventId: 'sfhist:017A000001' });
+  check(replay.outcomes?.phone === 'duplicate', `same change via catch-up id sfhist:017A000001 -> outcome "${replay.outcomes?.phone}", value unchanged`);
 
   // ---------------------------------------------------------------- 5
   title('5. Out of order: an OLDER phone edit arrives after a newer one');
@@ -165,6 +168,17 @@ async function main() {
   await waitFor(() => store.read((s) => outageIds.every((id) => s.records[id].sfId)), 15_000);
   check(store.read((s) => outageIds.every((id) => s.records[id].sfId)), `all 12 outage edits delivered ${((Date.now() - tUp) / 1000).toFixed(1)} s after recovery at cap ${CAP}/s`);
   check(!worker.breakerOpen, 'breaker closed');
+
+  // ---------------------------------------------------------------- 9
+  title('9. Sweeper: a row stuck in_flight (worker hung mid-call) is released while the service keeps running');
+  const stuck = portalSave(store, { portalId: rec().portalId, objectType: 'Contact', changedFields: { owner: 'cs.lead' } }, 'cs.user@client.example');
+  store.tx((s) => {
+    const r = s.outbox.find((o) => o.portalId === stuck.portalId && o.status === 'pending')!;
+    r.status = 'in_flight';
+    r.claimedAt = Date.now() - 61_000; // claimed 61 s ago by a worker that never came back
+  });
+  await waitFor(() => sf.records.get(SF_ID)?.fields.owner === 'cs.lead', 5000);
+  check(sf.records.get(SF_ID)?.fields.owner === 'cs.lead', 'stuck row released after 60 s and delivered, without a restart');
 
   worker.stop();
   server2.close();

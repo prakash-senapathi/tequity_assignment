@@ -7,6 +7,7 @@ export interface WorkerOptions {
   sfBaseUrl: string;
   rate: number; // requests per second cap we enforce (80 in production)
   pollMs?: number;
+  inFlightTimeoutMs?: number; // sweeper: in_flight longer than this goes back to pending (60 s)
   maxBackoffMs?: number;
   breakerProbeMs?: number; // while the breaker is open, one probe per this interval
   log?: (msg: string) => void;
@@ -52,6 +53,15 @@ export class Worker {
   /** Claim due rows (SELECT ... FOR UPDATE SKIP LOCKED in Postgres) and send them. */
   async tick() {
     const now = Date.now();
+    // Sweeper: a row in_flight for too long belongs to a crashed or hung worker; release it.
+    // Resending is safe (absolute values; creates are upserts by Portal_Id__c).
+    const stuckBefore = now - (this.o.inFlightTimeoutMs ?? 60_000);
+    if (this.store.read((s) => s.outbox.some((r) => r.status === 'in_flight' && (r.claimedAt ?? 0) < stuckBefore)))
+      this.store.tx((s) =>
+        s.outbox
+          .filter((r) => r.status === 'in_flight' && (r.claimedAt ?? 0) < stuckBefore)
+          .forEach((r) => ((r.status = 'pending'), (r.nextAttemptAt = now), this.log(`sweeper: outbox #${r.id} released`))),
+      );
     // Breaker open: send nothing except one probe per breakerProbeMs. The probe takes the
     // oldest pending row even if its back-off has not expired; that is the point of probing.
     if (this.breakerOpen && now < this.nextProbeAt) return;
@@ -61,7 +71,7 @@ export class Worker {
         .filter((r) => r.status === 'pending' && (probing || r.nextAttemptAt <= now))
         .filter((r) => !s.outbox.some((x) => x.portalId === r.portalId && x.status === 'in_flight'))
         .slice(0, probing ? 1 : 50);
-      due.forEach((r) => (r.status = 'in_flight'));
+      due.forEach((r) => ((r.status = 'in_flight'), (r.claimedAt = now)));
       return due.map((r) => ({ ...r }));
     });
     if (probing) this.nextProbeAt = now + (this.o.breakerProbeMs ?? 30_000);

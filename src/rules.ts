@@ -22,8 +22,14 @@ export function applyField(
   field: string,
   value: string,
   meta: FieldMeta,
-  forceOutcome?: 'echo',
+  forceOutcome?: 'echo' | 'duplicate',
 ): FieldChange {
+  // Same change seen twice under different eventIds (a late real webhook after the
+  // catch-up job imported it from field history): keep one fact, mark the copy.
+  const sameFact = s.fieldChanges.some(
+    (c) => c.portalId === rec.portalId && c.field === field && c.newValue === value && c.ts === meta.ts && c.actor === meta.actor,
+  );
+  if (sameFact && !forceOutcome) forceOutcome = 'duplicate';
   const applied = !forceOutcome && wins(meta, rec.fieldMeta[field]);
   const change: FieldChange = {
     id: nextId(s),

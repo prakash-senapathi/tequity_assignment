@@ -60,8 +60,9 @@ export function applyWebhook(store: Store, w: Webhook): InboundResult {
     const m = meta(w.occurredAt, 'salesforce', w.changedBy, w.eventId);
     const outcomes: Record<string, string> = {};
     for (const [field, value] of Object.entries(w.changedFields)) {
-      // Full-record case (Q2): a field equal to ours is not a change. Skip it.
-      if (!echo && rec.fields[field] === value && rec.fieldMeta[field]) continue;
+      // Full-record payload (Q2): a field equal to ours is not a change. Only then skip it;
+      // in a changed-fields payload every field is a fact for history (maybe a duplicate).
+      if (w.fullRecord && !echo && rec.fields[field] === value && rec.fieldMeta[field]) continue;
       outcomes[field] = applyField(s, rec, field, value, m, echo ? 'echo' : undefined).outcome;
     }
     return { status: 200 as const, result: 'processed' as const, outcomes };
