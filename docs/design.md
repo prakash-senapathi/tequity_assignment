@@ -59,11 +59,12 @@ Why not a queue such as Kafka: a portal save must update the record and enqueue 
   "changedBy": "sales.user@client.example",
   "changedFields": { "phone": "+919876543210" },
   "changeType": "update",
-  "systemModstamp": "2026-11-02T11:30:04.120Z"
+  "systemModstamp": "2026-11-02T11:30:04.120Z",
+  "portalId": null
 }
 ```
 
-Added fields: `changeType` (`create`/`update`, so creates are explicit), `systemModstamp` (optional tie-break). Responses: `200` accepted, including duplicates; `400` bad shape; `401` bad signature; `503` database down (Salesforce may retry).
+Added fields: `changeType` (`create`/`update`, so creates are explicit); `systemModstamp` (optional tie-break); `portalId`, the value of Salesforce's `Portal_Id__c` external-ID field, so the echo of our own create can be matched even if it arrives before the worker has stored the new Salesforce id (without it, that echo would create a duplicate record). Responses: `200` accepted, including duplicates; `400` bad shape; `401` bad signature; `503` database down (Salesforce may retry).
 
 ### Interface (B): us → Salesforce
 
@@ -90,7 +91,7 @@ Order rule: first whatever loses data silently, last whatever only costs time.
 6. **Outage: drain and catch-up.** Builds on (5) and (3).
 7. **Observability.**
 
-Components appear only when a subproblem needs them: per-field metadata (1), `id_map` (2), `inbound_events` (3), the integration user check (4), `outbox` + rate limiter (5), `sync_state` + catch-up job (6).
+Components appear only when a subproblem needs them: per-field metadata (1), `records.sf_id` + Salesforce's `Portal_Id__c` (2), `inbound_events` (3), the integration user check (4), `outbox` + rate limiter (5), `sync_state` + catch-up job (6).
 
 ---
 
@@ -170,7 +171,7 @@ Consequences:
 2. Validate shape: known `objectType`, `changedFields` only has in-scope fields, `occurredAt` parses. Fail → `400`. Unknown extra fields are ignored and logged.
 3. `BEGIN`.
 4. `INSERT INTO inbound_events(event_id) ON CONFLICT DO NOTHING`. **0 rows → duplicate:** `COMMIT`, return `200`. Nothing else happens.
-5. Find the record by `sf_id` with `SELECT ... FOR UPDATE` (row lock: two webhooks for one record apply in turn). Not found → create it (`changeType=create`, or an unknown id).
+5. Find the record by `sf_id` with `SELECT ... FOR UPDATE` (row lock: two webhooks for one record apply in turn). Not found, but `portalId` names one of our records → set its `sf_id` (the echo of our own create beat the worker). Still not found → create it.
 6. If full record (Q2): drop fields equal to the current value.
 7. If `changedBy` is the integration user: every field gets a `field_changes` row with outcome `echo`, nothing is applied (§8). Otherwise, for each field, run the rule in §5 and write `field_changes` rows.
 8. **No outbox write. Ever.** (§8)

@@ -70,6 +70,7 @@ export class FakeSalesforce {
         changedBy: INTEGRATION_USER,
         changedFields: fields,
         changeType: isUpsert ? 'create' : 'update',
+        portalId: rec.portalId,
       });
     });
   }

@@ -39,6 +39,11 @@ export function applyWebhook(store: Store, w: Webhook): InboundResult {
     s.inboundEvents[w.eventId] = new Date().toISOString();
 
     let rec: RecordRow | undefined = findBySfId(s, w.recordId);
+    // Our own create can echo back before the worker stored the new sfId: link by Portal_Id__c.
+    if (!rec && w.portalId && s.records[w.portalId]) {
+      rec = s.records[w.portalId];
+      rec.sfId = w.recordId;
+    }
     if (!rec) {
       rec = {
         portalId: `p_${nextId(s)}`,

@@ -57,6 +57,7 @@ export interface Webhook {
   changedBy: string;
   changedFields: Record<string, string>;
   changeType?: 'create' | 'update';
+  portalId?: string; // Salesforce's Portal_Id__c external-id field, when set
 }
 
 export const INTEGRATION_USER = 'integration@client.example';
